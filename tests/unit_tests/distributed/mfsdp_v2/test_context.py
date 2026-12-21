@@ -177,17 +177,13 @@ def test_recorded_execution_order(distributed_setup):
 
 @pytest.mark.parametrize("prefetch", list(PartialGradPrefetch), ids=lambda p: p.name)
 def test_prefetch_partial_grads_policy(distributed_setup, prefetch):
-    """Recorded replay allocates non-fused inputs ahead only with PartialGradPrefetch.ALL."""
+    """Replay allocates non-fused inputs ahead only with PartialGradPrefetch.ALL."""
     if distributed_setup.world_size < 2:
         pytest.skip("Requires an inner reduce-scatter.")
     device = distributed_setup.device
     mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
     model = nn.Sequential(nn.Linear(16, 16, bias=False), nn.Linear(16, 16, bias=False)).to(device)
-    with fully_shard_context(
-        FsdpContext(
-            device=device, runtime_policy=RuntimePolicy(prefetch_order=PrefetchOrder.RECORDED)
-        )
-    ) as context:
+    with fully_shard_context(FsdpContext(device=device)) as context:
         for layer in model:
             fully_shard(
                 layer,

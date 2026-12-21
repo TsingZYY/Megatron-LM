@@ -45,10 +45,10 @@ class SchedulePolicy:
             recomputation fails in Transformer Engine.
         prefetch_partial_grads: Which of this module's reduce-scatter inputs are allocated
             ahead. Fused weight-gradient inputs are always allocated before backward, one
-            module ahead. With ALL, in recorded-order replay, the previous reduction also
-            allocates the non-fused inputs before queuing its own, so packing doesn't wait
-            for that reduce-scatter; this costs their memory from the previous reduction
-            until this module's. With FUSED_ONLY, non-fused inputs are allocated when packing.
+            module ahead. With ALL, the previous reduction also allocates the non-fused
+            inputs before queuing its own, so packing doesn't wait for that reduce-scatter;
+            this costs their memory from the previous reduction until this module's. With
+            FUSED_ONLY, non-fused inputs are allocated when packing.
     """
 
     forward_prefetch_size: int | None = None
