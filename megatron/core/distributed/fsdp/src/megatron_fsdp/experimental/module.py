@@ -501,7 +501,7 @@ class FsdpModule:
         # Fused groups write their RS input during backward, so wait here (PRE_BACKWARD).
         # Ordinary groups only consume theirs when packing, and wait in POST_ACCUMULATE_GRAD
         # (see _reduce_inner_gradients), so backward compute does not wait on earlier reductions.
-        if self._has_fused_reduce_scatter_input():
+        if self._has_fused_reduce_scatter_input:
             context.current_stream().wait_event(self._partial_grad_allocated)
 
         if not recording:
@@ -610,6 +610,7 @@ class FsdpModule:
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
 
+    @cached_property
     def _has_fused_reduce_scatter_input(self) -> bool:
         """Return whether any group writes its reduce-scatter input during backward."""
         return any(
