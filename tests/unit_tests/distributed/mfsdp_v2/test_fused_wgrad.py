@@ -304,7 +304,7 @@ def test_fused_wgrad_accumulates_across_backward_calls(distributed_setup):
 def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
     distributed_setup, backward_prefetch_size
 ):
-    """Each backward allocates only the next module's buffer, whatever the prefetch budget.
+    """Each reduction allocates only the next module's buffer, whatever the prefetch budget.
 
     A buffer is dropped once its reduce-scatter is launched, so at most two are alive.
     """
@@ -325,20 +325,23 @@ def test_fused_wgrad_buffer_is_allocated_one_module_ahead(
         (group,) = layer.parameter_groups
         groups.append(group)
 
-    def check_buffers(expected_layers):
-        def pre_hook(_module, _grad_output):
-            live_layers = {i for i, group in enumerate(groups) if group.partial_grad is not None}
-            assert live_layers == expected_layers
+    live_before_reduction = {}
+    for i, layer in enumerate(model):
 
-        return pre_hook
+        def reduce(i=i, reduce=layer._reduce_gradient_groups):
+            live_before_reduction[i] = {
+                j for j, group in enumerate(groups) if group.partial_grad is not None
+            }
+            reduce()
+
+        layer._reduce_gradient_groups = reduce
 
     # The first step records the execution order; lookahead runs from the second.
     model(torch.randn(4, 16, device=device)).sum().backward()
-
-    # Backward runs 2 -> 1 -> 0. Each layer prepares the next layer's buffer.
-    model[2].register_full_backward_pre_hook(check_buffers({2, 1}))
-    model[1].register_full_backward_pre_hook(check_buffers({1, 0}))
-    model[0].register_full_backward_pre_hook(check_buffers({0}))
+    live_before_reduction.clear()
     model(torch.randn(4, 16, device=device)).sum().backward()
 
+    # Backward runs 2 -> 1 -> 0. Each layer allocates the next layer's buffer before
+    # launching its own reduce-scatter.
+    assert live_before_reduction == {2: {2, 1}, 1: {1, 0}, 0: {0}}
     assert all(group.partial_grad is None for group in groups)

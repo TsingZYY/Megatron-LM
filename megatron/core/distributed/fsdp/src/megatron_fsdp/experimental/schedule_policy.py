@@ -43,12 +43,13 @@ class SchedulePolicy:
             re-entering this module's forward hooks, e.g. a checkpointed submodule.
             Otherwise, backward unshards gather only columnwise planes, and the
             recomputation fails in Transformer Engine.
-        prefetch_partial_grads: Which of this module's reduce-scatter inputs are allocated
-            ahead. Fused weight-gradient inputs are always allocated before backward, one
-            module ahead. With ALL, the previous reduction also allocates the non-fused
-            inputs before queuing its own, so packing doesn't wait for that reduce-scatter;
-            this costs their memory from the previous reduction until this module's. With
-            FUSED_ONLY, non-fused inputs are allocated when packing.
+        prefetch_partial_grads: Which of this module's reduce-scatter inputs the previous
+            reduction allocates before queuing its own, so this module doesn't wait for that
+            reduce-scatter. Fused weight-gradient inputs always are, because backward writes
+            into them; a module whose inputs weren't allocated by then allocates them before
+            backward. With ALL, the non-fused inputs are too, which costs their memory from
+            the previous reduction until this module's. With FUSED_ONLY, they are allocated
+            when packing.
     """
 
     forward_prefetch_size: int | None = None

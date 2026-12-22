@@ -351,7 +351,7 @@ class FsdpModule:
     def _prefetch_parameter_groups(self, order: ExecutionOrder, prefetch_size: int | None) -> None:
         """Prefetch weights for future hooks in this pass."""
 
-        def weight_successors() -> Iterator[tuple[FsdpModule, Phase]]:
+        def upcoming_unshards() -> Iterator[tuple[FsdpModule, Phase]]:
             for event in order.remaining():
                 match event.kind:
                     case ExecutionEvent.Kind.PRE_FORWARD:
@@ -359,20 +359,20 @@ class FsdpModule:
                     case ExecutionEvent.Kind.PRE_BACKWARD:
                         yield cast(FsdpModule, event.module), Phase.BACKWARD
 
-        successors = weight_successors()
+        unshards = upcoming_unshards()
         if prefetch_size is None:
-            # An unspecified budget prefetches just one successor.
-            successor = next(successors, None)
-            if successor is not None:
-                module, phase = successor
+            # An unspecified budget prefetches just the next module.
+            unshard = next(unshards, None)
+            if unshard is not None:
+                module, phase = unshard
                 module.unshard(phase, wait=False)
             return
 
         while prefetch_size > 0:
-            successor = next(successors, None)
-            if successor is None:
+            unshard = next(unshards, None)
+            if unshard is None:
                 return
-            module, phase = successor
+            module, phase = unshard
             # If we're below the target, gather the entire next module.
             # That gather can put us over the target. Keep this behavior from
             # MFSDP v1 for now to avoid changing which gathers are issued.
@@ -493,32 +493,13 @@ class FsdpModule:
         if not recording:
             self._prefetch_parameter_groups(order, self._schedule_policy.backward_prefetch_size)
 
-        # The previous module in backward order allocated this module's fused partial_grads;
-        # the first module allocates its own. Wait even when the previous module is this one's
-        # parent, whose reductions have not run yet.
+        # The previous post_accumulate_grad() usually allocated this module's fused partial_grads.
+        # Allocate any that are missing, e.g. in the first module to reduce.
         self._allocate_partial_gradients(fused_wgrad_only=True)
         self._bind_partial_gradients()
-        # Fused groups write their RS input during backward, so wait here (PRE_BACKWARD).
-        # Ordinary groups only consume theirs when packing, and wait in POST_ACCUMULATE_GRAD
-        # (see _reduce_inner_gradients), so backward compute does not wait on earlier reductions.
-        if self._has_fused_reduce_scatter_input:
-            context.current_stream().wait_event(self._partial_grad_allocated)
-
-        if not recording:
-            # Allocate and zero the next module's fused buffer before queuing this module's
-            # reduce-scatter. Both run on the same stream, so allocating later would make
-            # the next backward wait for this reduce-scatter and lose the overlap.
-            # https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
-            # Non-fused buffers are needed only when packing; post_accumulate_grad() allocates
-            # them ahead of the next POST_ACCUMULATE_GRAD.
-            for next_event in order.remaining():
-                if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
-                    continue
-                if next_event.kind is ExecutionEvent.Kind.PRE_BACKWARD:
-                    cast(FsdpModule, next_event.module)._allocate_partial_gradients(
-                        fused_wgrad_only=True
-                    )
-                break
+        # With no allocated reduce-scatter inputs, the event stays unrecorded and the wait is a
+        # no-op.
+        context.current_stream().wait_event(self._partial_grad_allocated)
 
     def post_backward(self) -> None:
         """Finish this module's backward and release weights when safe."""
@@ -552,19 +533,25 @@ class FsdpModule:
             self.bind_sharded_parameters()
 
     def _prefetch_next_partial_gradients(self, order: ExecutionOrder) -> None:
-        """Allocate the next reduction's non-fused inputs before queuing this module's.
+        """Allocate the next reduction's inputs before queuing this module's.
 
         Both run on the inner reduction stream, so allocating after this module's
-        reduce-scatter would make the next module's packing wait for it. Stops at the next
-        forward so a buffer never lives through another microbatch's forward.
+        reduce-scatter would make the next module wait for it: in backward for fused
+        inputs, which Transformer Engine writes into, and when packing for the others.
+        https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/distributed/fsdp/src/docs/runtime_schedule.md#fused-weight-gradients
         """
         for next_event in order.remaining():
             if next_event.kind is ExecutionEvent.Kind.PRE_FORWARD:
+                # This backward has no more reductions. The next one belongs to the next
+                # microbatch, so allocating it now would hold its buffer through that
+                # microbatch's forward. Its pre_backward() allocates fused buffers instead.
                 return
             if next_event.kind is ExecutionEvent.Kind.POST_ACCUMULATE_GRAD:
                 next_module = cast(FsdpModule, next_event.module)
-                if next_module._schedule_policy.prefetch_partial_grads is PartialGradPrefetch.ALL:
-                    next_module._allocate_partial_gradients(fused_wgrad_only=False)
+                prefetch = next_module._schedule_policy.prefetch_partial_grads
+                next_module._allocate_partial_gradients(
+                    fused_wgrad_only=prefetch is PartialGradPrefetch.FUSED_ONLY
+                )
                 return
 
     def _reduce_gradient_groups(self) -> None:
@@ -609,14 +596,6 @@ class FsdpModule:
         # Preserve the existing completion dependency for outer reduction and
         # finish_grad_sync(), without making compute wait for earlier collectives.
         self.context.inner_reduction_stream.wait_stream(self.context.current_stream())
-
-    @cached_property
-    def _has_fused_reduce_scatter_input(self) -> bool:
-        """Return whether any group writes its reduce-scatter input during backward."""
-        return any(
-            group.requires_grad and group.fuse_wgrad_accumulation and group.requires_inner_reduction
-            for group in self._parameter_groups
-        )
 
     def _reduce_inner_gradients(self, group: FsdpParameterGroup) -> None:
         """Pack on compute and enqueue reduction on the inner reduction stream.
